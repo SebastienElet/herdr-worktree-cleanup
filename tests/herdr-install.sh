@@ -22,10 +22,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir "$trial/home" "$trial/plugin" "$trial/repo"
+mkdir "$trial/home" "$trial/plugin" "$trial/repo" "$trial/bin"
 cp -R Cargo.toml Cargo.lock rust-toolchain.toml herdr-plugin.toml src "$trial/plugin"
+cat > "$trial/bin/docker" <<'DOCKER'
+#!/bin/sh
+printf '%s\n' "$*" >> "$DOCKER_CALLS"
+DOCKER
+chmod +x "$trial/bin/docker"
 herdr_environment=(
-  env -i "HOME=$trial/home" "PATH=$PATH" SHELL=/bin/sh TERM=xterm-256color
+  env -i "HOME=$trial/home" "PATH=$trial/bin:$PATH" SHELL=/bin/sh TERM=xterm-256color
+  "DOCKER_CALLS=$trial/docker-calls"
   "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
   GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=url.file://$trial/plugin.insteadOf"
@@ -35,7 +41,7 @@ run_herdr() {
   "${herdr_environment[@]}" "$herdr_binary" "$@"
 }
 fixture_git() {
-  env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git \
+  "${herdr_environment[@]}" git \
     -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@"
 }
 
@@ -99,6 +105,11 @@ jq -e --arg removed "removed $trial/clean" '
 ' <<< "$logs"
 test ! -e clean
 test "$(cat protected/kept-data)" = important
+if [[ -f docker-calls ]]; then
+  printf '%s\n' 'Closing a workspace invoked Docker:' >&2
+  cat docker-calls >&2
+  exit 1
+fi
 
 run_herdr plugin uninstall "$plugin_id"
 run_herdr plugin list --plugin "$plugin_id" --json | jq -e '.result.plugins == []'
