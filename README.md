@@ -35,7 +35,23 @@ Accepted parity exception: malformed `length` array coercion is limited to 4,096
 Beyond that, the handler returns `failed: Maximum call stack size exceeded.` with exit code 1.
 This deterministic limit replaces Bun's runtime-dependent stack limit; JSON parsing is not capped by it.
 
-After publication, install in a durable directory:
+## Installation
+
+For a published source tag, install with Git and Rustup on macOS ARM64. Replace
+`vX.Y.Z` with the published tag. Herdr builds the executable using the toolchain
+in `rust-toolchain.toml` and the dependencies in `Cargo.lock`.
+
+```sh
+herdr plugin install SebastienElet/herdr-worktree-cleanup --ref refs/tags/vX.Y.Z
+```
+
+Run the same command with the desired tag to upgrade or roll back on Herdr 0.9.3
+or later. `herdr plugin list --plugin dotfiles.worktree-cleanup --json` shows
+the tag and resolved commit. Uninstall with
+`herdr plugin uninstall dotfiles.worktree-cleanup`.
+
+The npm distribution is available during the transition. To use it, install in
+a durable directory:
 
 ```sh
 mkdir -p "$HOME/.local/share/herdr-worktree-cleanup"

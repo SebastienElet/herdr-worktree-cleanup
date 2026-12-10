@@ -37,6 +37,20 @@ jobs:
       - run: cargo test --locked
       - run: npm run build
       - run: npm test
+      - name: Install and exercise the plugin in Herdr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while read -r version checksum; do
+            binary="$RUNNER_TEMP/herdr-$version"
+            gh release download "$version" --repo herdrdev/herdr --pattern herdr-macos-aarch64 --output "$binary"
+            printf '%s  %s\n' "$checksum" "$binary" | shasum -a 256 -c
+            chmod +x "$binary"
+            bash tests/herdr-install.sh "$binary"
+          done <<'RELEASES'
+          v0.9.3 5173a3e0ae42d5d1ab7ebfa5d5e6329f7c3d23f8e1a3677c7ce3231da2884157
+          v0.9.5 fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2
+          RELEASES
   ci:
     if: always()
     needs: [rust, macos]

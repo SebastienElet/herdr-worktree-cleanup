@@ -5,6 +5,12 @@ min_herdr_version = "0.9.3"
 description = "Remove linked worktrees; set --docker-cleanup=stop to stop containers with an exact Compose working_dir label match"
 platforms = ["macos"]
 
+[[build]]
+command = ["sh", "-c", "test \"$(uname -m)\" = arm64 || { echo 'This plugin requires macOS ARM64.' >&2; exit 1; }"]
+
+[[build]]
+command = ["cargo", "install", "--path", ".", "--locked", "--root", ".", "--target", "aarch64-apple-darwin"]
+
 [[events]]
 on = "workspace.closed"
 command = ["bin/herdr-worktree-cleanup", "--docker-cleanup=off"]
