@@ -7,7 +7,7 @@ description = "Conservative linked-worktree cleanup on Herdr workspace closure"
 repository = "https://github.com/SebastienElet/herdr-worktree-cleanup"
 
 [dependencies]
-serde_json = { version = "=1.0.154", features = ["preserve_order"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 tempfile = "=3.27.0"
 
 [lints.rust]
