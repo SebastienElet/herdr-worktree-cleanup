@@ -51,19 +51,6 @@ Run the same command with the desired tag to upgrade or roll back on Herdr 0.9.3
 or later. `herdr plugin list --plugin dotfiles.worktree-cleanup --json` shows
 the tag and resolved commit. Uninstall with
 `herdr plugin uninstall dotfiles.worktree-cleanup`.
-
-The npm distribution is available during the transition. To use it, install in
-a durable directory:
-
-```sh
-mkdir -p "$HOME/.local/share/herdr-worktree-cleanup"
-cd "$HOME/.local/share/herdr-worktree-cleanup"
-npm install --save-exact --ignore-scripts @sebastienelet/herdr-worktree-cleanup@2.0.0
-herdr plugin link "$PWD/node_modules/@sebastienelet/herdr-worktree-cleanup-darwin-arm64"
-```
-
-Keep the installation lockfile; reproduce with `npm ci --ignore-scripts`. The native package
-contains the Herdr manifest and binary; the main package exposes the Node ≥22.14.0 CLI launcher.
 See [distribution decision](docs/adr/0001-native-rust-distribution.md).
 
 Development (Rust toolchain pinned in `rust-toolchain.toml`):
@@ -72,7 +59,11 @@ Development (Rust toolchain pinned in `rust-toolchain.toml`):
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-npm run build
-npm test
 actionlint
+```
+
+Before a release, run the local macOS Herdr install check:
+
+```sh
+bash tests/herdr-install.sh "$(command -v herdr)"
 ```
