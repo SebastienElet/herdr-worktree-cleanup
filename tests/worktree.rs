@@ -15,12 +15,18 @@ fn isolated(command: &mut Command) -> &mut Command {
         "GIT_CONFIG_COUNT",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "HERDR_BIN_PATH",
+        "XDG_CONFIG_HOME",
     ] {
         command.env_remove(key);
     }
     command
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "HERDR_PLUGIN_CONFIG_DIR",
+            "/nonexistent-herdr-worktree-cleanup-test-config",
+        )
 }
 
 fn git(directory: &Path, args: &[&str]) -> String {
@@ -252,7 +258,9 @@ fn protected_ignored_paths_keep_their_contents() {
         "node_modules-backup/notes.txt",
         "target-backup/notes.txt",
         ".moon/notes.txt",
-        "packages/app/node_modules/notes.txt",
+        "packages/app/node_modules",
+        "packages/app/node_modules-backup/notes.txt",
+        "packages/app/dist",
         "protected/notes \nü.txt",
         "node_modules",
         "target",
@@ -898,4 +906,750 @@ fn array_length_coercion_has_a_deterministic_boundary() {
             assert!(output.stderr.is_empty());
         }
     }
+}
+
+fn bin_command(args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_herdr-worktree-cleanup"));
+    isolated(&mut cmd).args(args);
+    cmd
+}
+
+#[test]
+fn root_and_nested_default_caches_and_build_artifacts_are_removed() {
+    for relative in [
+        ".bun-install-cache/demo-package/cache-entry",
+        ".turbo/cache-entry",
+        "packages/app/.turbo/cache-entry",
+        "packages/app/node_modules/demo-package/index.js",
+        "packages/app/dist/index.js",
+        "dist/bundle.js",
+        "packages/app/build/output.js",
+        "packages/app/.next/cache/chunk.js",
+        "packages/app/.moon/cache/hash.json",
+        "packages/app/target/debug/app",
+        "services/api/__pycache__/mod.cpython-312.pyc",
+        "services/api/.pytest_cache/v/cache/lastfailed",
+    ] {
+        let repo = Repository::new();
+        repo.ignored_file(relative, "*");
+        assert_result(
+            &repo.invoke(),
+            0,
+            &format!("removed {}\n", repo.checkout.display()),
+        );
+        assert!(!repo.checkout.exists(), "expected removal for {relative}");
+        repo.branch_survives();
+    }
+}
+
+#[test]
+fn nested_symlink_named_like_disposable_directory_is_protected() {
+    let repo = Repository::new();
+    let link = repo.ignored_file("packages/app/dist", "dist");
+    fs::remove_file(&link).unwrap();
+    let external = repo.repository.join("external-dir");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("keep.txt"), "external data").unwrap();
+    std::os::unix::fs::symlink(&external, &link).unwrap();
+
+    assert_failed(&repo.invoke(), "failed: protected ignored path ");
+    assert_eq!(fs::read_link(&link).unwrap(), external);
+    assert_eq!(
+        fs::read_to_string(external.join("keep.txt")).unwrap(),
+        "external data"
+    );
+}
+
+#[test]
+fn persistent_global_and_per_repo_config_extends_defaults_without_replacing_them() {
+    let repo = Repository::new();
+    let other_repo = Repository::new();
+    let config_dir = repo._root.path().join("plugin-config");
+    fs::create_dir(&config_dir).unwrap();
+    let real_config = repo._root.path().join("dotfiles-config.json");
+    fs::write(
+        &real_config,
+        json!({
+            "extra_disposable_directories": [".local-tool-cache"],
+            "repos": {
+                repo.repository.to_str().unwrap(): {
+                    "extra_disposable_directories": [".monorepo-cache"],
+                    "disposable_files": ["certs/dev.pem"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&real_config, config_dir.join("config.json")).unwrap();
+
+    repo.ignored_file("node_modules/pkg/index.js", "node_modules/");
+    repo.ignored_file(".local-tool-cache/entry", ".local-tool-cache/");
+    repo.ignored_file("packages/app/.local-tool-cache/entry", ".local-tool-cache/");
+    repo.ignored_file("packages/app/.monorepo-cache/entry", ".monorepo-cache/");
+    repo.ignored_file("certs/dev.pem", "certs/");
+
+    let output = command(&repo.event().to_string(), &[])
+        .env("HERDR_PLUGIN_CONFIG_DIR", &config_dir)
+        .output()
+        .unwrap();
+    assert_result(
+        &output,
+        0,
+        &format!("removed {}\n", repo.checkout.display()),
+    );
+    assert!(!repo.checkout.exists());
+
+    let protected_cert = other_repo.ignored_file("certs/dev.pem", "certs/");
+    let output = command(&other_repo.event().to_string(), &[])
+        .env("HERDR_PLUGIN_CONFIG_DIR", &config_dir)
+        .output()
+        .unwrap();
+    assert_failed(&output, "failed: protected ignored path ");
+    assert!(protected_cert.exists());
+}
+
+#[test]
+fn repository_local_config_file_extends_defaults_and_rejects_symlinks() {
+    let repo = Repository::new();
+    fs::write(
+        repo.repository.join(".herdr-worktree-cleanup.json"),
+        json!({
+            "extra_disposable_directories": [".custom-cache"],
+            "disposable_files": [".env.local"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    repo.ignored_file("packages/web/.custom-cache/item", ".custom-cache/");
+    repo.ignored_file(".env.local", ".env.local");
+    assert_result(
+        &repo.invoke(),
+        0,
+        &format!("removed {}\n", repo.checkout.display()),
+    );
+    assert!(!repo.checkout.exists());
+
+    let repo = Repository::new();
+    let external = repo._root.path().join("external-config.json");
+    fs::write(&external, r#"{"extra_disposable_directories":[".custom"]}"#).unwrap();
+    std::os::unix::fs::symlink(
+        &external,
+        repo.repository.join(".herdr-worktree-cleanup.json"),
+    )
+    .unwrap();
+    let cache = repo.ignored_file(".custom/item", ".custom/");
+    assert_failed(&repo.invoke(), "failed: invalid repository config");
+    assert!(cache.exists());
+}
+
+#[test]
+fn invalid_persistent_config_fails_closed() {
+    for body in [
+        "not-json",
+        r#"{"unknown_field":[]}"#,
+        r#"{"extra_disposable_directories":["../escape"]}"#,
+        r#"{"repos":{"relative/path":{}}}"#,
+    ] {
+        let repo = Repository::new();
+        let config_dir = repo._root.path().join("bad-config");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("config.json"), body).unwrap();
+        let output = command(&repo.event().to_string(), &[])
+            .env("HERDR_PLUGIN_CONFIG_DIR", &config_dir)
+            .output()
+            .unwrap();
+        assert_failed(&output, "failed: invalid config");
+        assert!(repo.checkout.exists());
+    }
+}
+
+#[test]
+fn empty_disposable_directories_flag_still_protects_all_ignored_files() {
+    let repo = Repository::new();
+    let config_dir = repo._root.path().join("strict-config");
+    fs::create_dir(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.json"),
+        r#"{"extra_disposable_directories":[".local"],"disposable_files":[".env"]}"#,
+    )
+    .unwrap();
+    fs::write(repo.repository.join(".env"), "SECRET=same\n").unwrap();
+    let env_file = repo.ignored_file(".env", ".env");
+    fs::write(&env_file, "SECRET=same\n").unwrap();
+
+    let record = bin_command(&[
+        "record-generated",
+        "--worktree",
+        repo.checkout.to_str().unwrap(),
+        ".env",
+    ])
+    .output()
+    .unwrap();
+    assert!(record.status.success(), "{record:?}");
+
+    let output = command(
+        &repo.event().to_string(),
+        &["--disposable-ignored-directories=[]"],
+    )
+    .env("HERDR_PLUGIN_CONFIG_DIR", &config_dir)
+    .output()
+    .unwrap();
+    assert_failed(&output, "failed: protected ignored path ");
+    assert_eq!(fs::read_to_string(env_file).unwrap(), "SECRET=same\n");
+}
+
+#[test]
+fn env_file_identical_to_primary_checkout_is_disposable_while_unique_or_modified_is_protected() {
+    let repo = Repository::new();
+    fs::write(repo.repository.join(".env"), "DEMO=1\nTOKEN=abc\n").unwrap();
+    fs::create_dir_all(repo.repository.join("packages/app")).unwrap();
+    fs::write(repo.repository.join("packages/app/.env"), "APP=1\n").unwrap();
+
+    let root_env = repo.ignored_file(".env", ".env");
+    fs::write(&root_env, "DEMO=1\nTOKEN=abc\n").unwrap();
+    let nested_env = repo.ignored_file("packages/app/.env", "packages/app/.env");
+    fs::write(&nested_env, "APP=1\n").unwrap();
+
+    assert_result(
+        &repo.invoke(),
+        0,
+        &format!("removed {}\n", repo.checkout.display()),
+    );
+    assert!(!repo.checkout.exists());
+
+    let repo = Repository::new();
+    let unique_env = repo.ignored_file(".env", ".env");
+    fs::write(&unique_env, "SUPER_SECRET_VALUE=do-not-leak\n").unwrap();
+    let output = repo.invoke();
+    assert_failed(&output, "failed: protected ignored path \".env\"");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("SUPER_SECRET_VALUE"), "{stdout}");
+    assert!(!stdout.contains("do-not-leak"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(unique_env).unwrap(),
+        "SUPER_SECRET_VALUE=do-not-leak\n"
+    );
+
+    let repo = Repository::new();
+    fs::write(repo.repository.join(".env"), "DEMO=1\n").unwrap();
+    let modified_env = repo.ignored_file(".env", ".env");
+    fs::write(&modified_env, "DEMO=1\nWORKTREE_SECRET=xyz\n").unwrap();
+    let output = repo.invoke();
+    assert_failed(&output, "failed: protected ignored path \".env\"");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("WORKTREE_SECRET"));
+    assert!(modified_env.exists());
+}
+
+#[test]
+fn env_symlink_in_worktree_or_primary_is_never_followed() {
+    let repo = Repository::new();
+    let primary_env = repo.repository.join(".env");
+    fs::write(&primary_env, "DEMO=1\n").unwrap();
+    let link = repo.ignored_file(".env", ".env");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&primary_env, &link).unwrap();
+    assert_failed(&repo.invoke(), "failed: protected ignored path \".env\"");
+    assert_eq!(fs::read_link(&link).unwrap(), primary_env);
+
+    let repo = Repository::new();
+    let external = repo._root.path().join("external.env");
+    fs::write(&external, "DEMO=1\n").unwrap();
+    std::os::unix::fs::symlink(&external, repo.repository.join(".env")).unwrap();
+    let worktree_env = repo.ignored_file(".env", ".env");
+    fs::write(&worktree_env, "DEMO=1\n").unwrap();
+    assert_failed(&repo.invoke(), "failed: protected ignored path \".env\"");
+    assert!(worktree_env.exists());
+}
+
+#[test]
+fn recorded_generated_files_are_disposable_until_modified() {
+    let repo = Repository::new();
+    let env_file = repo.ignored_file(".env", ".env");
+    fs::write(&env_file, "PORT=4123\nCOMPOSE_PROJECT_NAME=wt-1\n").unwrap();
+    let cert_file = repo.ignored_file("certs/dev.pem", "certs/");
+    fs::write(&cert_file, "GENERATED-CERT\n").unwrap();
+
+    let record = bin_command(&[
+        "record-generated",
+        "--worktree",
+        repo.checkout.to_str().unwrap(),
+        ".env",
+        "certs/dev.pem",
+    ])
+    .output()
+    .unwrap();
+    assert_result(
+        &record,
+        0,
+        &format!(
+            "recorded 2 generated files for {}\n",
+            repo.checkout.display()
+        ),
+    );
+    assert_result(
+        &repo.invoke(),
+        0,
+        &format!("removed {}\n", repo.checkout.display()),
+    );
+    assert!(!repo.checkout.exists());
+
+    let repo = Repository::new();
+    let env_file = repo.ignored_file(".env", ".env");
+    fs::write(&env_file, "PORT=4123\n").unwrap();
+    let record = bin_command(&[
+        "record-generated",
+        "--worktree",
+        repo.checkout.to_str().unwrap(),
+        ".env",
+    ])
+    .output()
+    .unwrap();
+    assert!(record.status.success(), "{record:?}");
+
+    fs::write(&env_file, "PORT=4123\nUSER_ADDED_SECRET=keep-me\n").unwrap();
+    let output = repo.invoke();
+    assert_failed(&output, "failed: protected ignored path \".env\"");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("USER_ADDED_SECRET"));
+    assert!(!stdout.contains("keep-me"));
+    assert!(env_file.exists());
+}
+
+#[test]
+fn record_generated_rejects_symlinks_primary_checkout_and_corrupt_manifest_fails_closed() {
+    let repo = Repository::new();
+    let external = repo._root.path().join("outside.env");
+    fs::write(&external, "OUTSIDE=1\n").unwrap();
+    std::os::unix::fs::symlink(&external, repo.checkout.join(".env")).unwrap();
+    let output = bin_command(&[
+        "record-generated",
+        "--worktree",
+        repo.checkout.to_str().unwrap(),
+        ".env",
+    ])
+    .output()
+    .unwrap();
+    assert_failed(&output, "failed: cannot record generated file");
+
+    fs::write(repo.repository.join(".env"), "PRIMARY=1\n").unwrap();
+    let primary_output = bin_command(&[
+        "record-generated",
+        "--worktree",
+        repo.repository.to_str().unwrap(),
+        ".env",
+    ])
+    .output()
+    .unwrap();
+    assert_failed(&primary_output, "failed: path is not a linked Git worktree");
+
+    let repo = Repository::new();
+    let env_file = repo.ignored_file(".env", ".env");
+    fs::write(&env_file, "PORT=1\n").unwrap();
+    let git_dir = PathBuf::from(git(&repo.checkout, &["rev-parse", "--git-dir"]));
+    let git_dir = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        repo.checkout.join(git_dir)
+    };
+    fs::write(
+        git_dir.join("herdr-worktree-cleanup-generated.json"),
+        "{corrupt json",
+    )
+    .unwrap();
+    assert_failed(&repo.invoke(), "failed: invalid generated file manifest");
+    assert!(env_file.exists());
+}
+
+#[test]
+fn explicit_disposable_files_option_removes_regular_file_and_protects_symlink() {
+    let repo = Repository::new();
+    let env_file = repo.ignored_file(".env", ".env");
+    fs::write(&env_file, "CUSTOM_ONLY=1\n").unwrap();
+    let output = invoke(
+        &repo.event().to_string(),
+        &["--disposable-ignored-files=[\".env\"]"],
+    );
+    assert_result(
+        &output,
+        0,
+        &format!("removed {}\n", repo.checkout.display()),
+    );
+    assert!(!repo.checkout.exists());
+
+    let repo = Repository::new();
+    let external = repo._root.path().join("target.env");
+    fs::write(&external, "TARGET=1\n").unwrap();
+    let link = repo.ignored_file(".env", ".env");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&external, &link).unwrap();
+    let output = invoke(
+        &repo.event().to_string(),
+        &["--disposable-ignored-files=[\".env\"]"],
+    );
+    assert_failed(&output, "failed: protected ignored path \".env\"");
+    assert_eq!(fs::read_link(&link).unwrap(), external);
+}
+
+#[test]
+fn multiple_protected_paths_are_grouped_by_directory_and_trigger_herdr_notification() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repository::new();
+    fs::create_dir_all(repo.checkout.join("packages/app")).unwrap();
+    fs::write(repo.checkout.join("packages/app/index.ts"), "export {};\n").unwrap();
+    fs::write(
+        repo.checkout.join(".gitignore"),
+        ".env\n.local-tool-cache/\ncerts/\ncustom-cache/\n",
+    )
+    .unwrap();
+    git(
+        &repo.checkout,
+        &["add", ".gitignore", "packages/app/index.ts"],
+    );
+    git(&repo.checkout, &["commit", "-qm", "monorepo layout"]);
+
+    let env_path = repo.checkout.join(".env");
+    fs::write(&env_path, "API_SECRET=top-secret-value\n").unwrap();
+    for relative in [
+        ".local-tool-cache/a/1",
+        ".local-tool-cache/b/2",
+        "certs/dev.crt",
+        "certs/dev.key",
+        "packages/app/custom-cache/sub/x",
+    ] {
+        let full = repo.checkout.join(relative);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, "data\n").unwrap();
+    }
+
+    let notify_log = repo._root.path().join("herdr-notify.log");
+    let fake_herdr = repo._root.path().join("fake-herdr");
+    fs::write(
+        &fake_herdr,
+        "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$NOTIFY_LOG\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = command(&repo.event().to_string(), &[])
+        .env("HERDR_BIN_PATH", &fake_herdr)
+        .env("NOTIFY_LOG", &notify_log)
+        .output()
+        .unwrap();
+    assert_failed(&output, "failed: protected ignored paths: ");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\".env\""), "{stdout}");
+    assert!(
+        stdout.contains("\".local-tool-cache/\" (2 files)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"certs/\" (2 files)"), "{stdout}");
+    assert!(
+        stdout.contains("\"packages/app/custom-cache/\" (1 file)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("API_SECRET"), "{stdout}");
+    assert!(!stdout.contains("top-secret-value"), "{stdout}");
+
+    let logged = fs::read_to_string(&notify_log).unwrap();
+    assert!(logged.contains("[notification]\n[show]\n"), "{logged}");
+    assert!(
+        logged.contains("Worktree kept: checkout with spaces"),
+        "{logged}"
+    );
+    assert!(logged.contains(".local-tool-cache/"), "{logged}");
+    assert!(!logged.contains("API_SECRET"), "{logged}");
+    assert!(!logged.contains("top-secret-value"), "{logged}");
+    assert!(repo.checkout.exists());
+}
+
+#[test]
+fn clean_removal_does_not_send_herdr_notification() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repository::new();
+    let notify_log = repo._root.path().join("herdr-notify.log");
+    let fake_herdr = repo._root.path().join("fake-herdr");
+    fs::write(
+        &fake_herdr,
+        "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$NOTIFY_LOG\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = command(&repo.event().to_string(), &[])
+        .env("HERDR_BIN_PATH", &fake_herdr)
+        .env("NOTIFY_LOG", &notify_log)
+        .output()
+        .unwrap();
+    assert_result(
+        &output,
+        0,
+        &format!("removed {}\n", repo.checkout.display()),
+    );
+    assert!(!notify_log.exists());
+}
+
+fn write_fake_herdr_workspace_list(dir: &Path, open_checkouts: &[&Path]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspaces: Vec<Value> = open_checkouts
+        .iter()
+        .enumerate()
+        .map(|(index, checkout)| {
+            json!({
+                "workspace_id": format!("w{index}"),
+                "worktree": {
+                    "checkout_path": checkout,
+                    "is_linked_worktree": true
+                }
+            })
+        })
+        .collect();
+    let payload = json!({
+        "id": "cli:workspace:list",
+        "result": {
+            "type": "workspace_list",
+            "workspaces": workspaces
+        }
+    })
+    .to_string();
+    let payload_file = dir.join("workspaces.json");
+    fs::write(&payload_file, payload).unwrap();
+    let script = dir.join("fake-herdr-sweep");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = workspace ] && [ \"$2\" = list ]; then\n  cat '{}'\n  exit 0\nfi\nexit 1\n",
+            payload_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn sweep_dry_run_and_apply_preserve_open_locked_detached_dirty_and_protected_worktrees() {
+    let root = Builder::new().prefix("herdr-sweep-").tempdir().unwrap();
+    let repo_dir = root.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-q", "-b", "main"]);
+    fs::write(
+        repo_dir.join(".gitignore"),
+        ".bun-install-cache/\nnode_modules/\n.env\nsecret.txt\n",
+    )
+    .unwrap();
+    git(&repo_dir, &["add", ".gitignore"]);
+    git(&repo_dir, &["commit", "-qm", "initial"]);
+    fs::write(repo_dir.join(".env"), "SAME=1\n").unwrap();
+
+    let worktrees_dir = root.path().join("worktrees");
+    let repo_wt_root = worktrees_dir.join("repo");
+    fs::create_dir_all(&repo_wt_root).unwrap();
+
+    let add_wt = |name: &str| {
+        let path = repo_wt_root.join(name);
+        git(
+            &repo_dir,
+            &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+        );
+        path
+    };
+
+    let wt_clean_cache = add_wt("wt-clean-cache");
+    fs::create_dir_all(wt_clean_cache.join(".bun-install-cache/a")).unwrap();
+    fs::write(wt_clean_cache.join(".bun-install-cache/a/entry"), "cache").unwrap();
+    fs::write(wt_clean_cache.join(".env"), "SAME=1\n").unwrap();
+
+    let wt_open = add_wt("wt-open");
+    let wt_locked = add_wt("wt-locked");
+    git(
+        &repo_dir,
+        &["worktree", "lock", wt_locked.to_str().unwrap()],
+    );
+
+    let wt_detached = add_wt("wt-detached");
+    git(&wt_detached, &["checkout", "-q", "--detach"]);
+
+    let wt_dirty = add_wt("wt-dirty");
+    fs::write(wt_dirty.join("wip.txt"), "unsaved\n").unwrap();
+
+    let wt_protected = add_wt("wt-protected");
+    fs::write(wt_protected.join("secret.txt"), "keep\n").unwrap();
+
+    let canon = |path: &Path| fs::canonicalize(path).unwrap();
+    let wt_clean_canon = canon(&wt_clean_cache);
+    let wt_open_canon = canon(&wt_open);
+    let wt_locked_canon = canon(&wt_locked);
+    let wt_detached_canon = canon(&wt_detached);
+    let wt_dirty_canon = canon(&wt_dirty);
+    let wt_protected_canon = canon(&wt_protected);
+
+    let symlink_repo = worktrees_dir.join("symlink-repo");
+    std::os::unix::fs::symlink(&repo_wt_root, &symlink_repo).unwrap();
+
+    let fake_herdr = write_fake_herdr_workspace_list(root.path(), &[wt_open.as_path()]);
+
+    let dry_run = bin_command(&[
+        "sweep",
+        "--worktrees-dir",
+        worktrees_dir.to_str().unwrap(),
+        "--herdr-bin",
+        fake_herdr.to_str().unwrap(),
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(dry_run.status.code(), Some(0), "{dry_run:?}");
+    let dry_out = String::from_utf8_lossy(&dry_run.stdout);
+    assert!(
+        dry_out.contains(&format!("would remove {}", wt_clean_canon.display())),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!(
+            "skipped {}: workspace is open in Herdr",
+            wt_open_canon.display()
+        )),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!(
+            "kept {}: worktree is locked",
+            wt_locked_canon.display()
+        )),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!(
+            "skipped {}: checkout HEAD is detached",
+            wt_detached_canon.display()
+        )),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!(
+            "kept {}: worktree has modified or untracked files",
+            wt_dirty_canon.display()
+        )),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!(
+            "kept {}: protected ignored path \"secret.txt\"",
+            wt_protected_canon.display()
+        )),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains("summary (dry-run): 1 would remove, 3 kept, 2 skipped"),
+        "{dry_out}"
+    );
+    assert!(wt_clean_cache.exists());
+
+    let applied = bin_command(&[
+        "sweep",
+        "--apply",
+        "--worktrees-dir",
+        worktrees_dir.to_str().unwrap(),
+        "--herdr-bin",
+        fake_herdr.to_str().unwrap(),
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(applied.status.code(), Some(0), "{applied:?}");
+    let apply_out = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        apply_out.contains(&format!("removed {}", wt_clean_canon.display())),
+        "{apply_out}"
+    );
+    assert!(
+        apply_out.contains("summary (apply): 1 removed, 3 kept, 2 skipped, 0 failed"),
+        "{apply_out}"
+    );
+
+    assert!(!wt_clean_cache.exists());
+    assert!(git(&repo_dir, &["branch", "--list", "wt-clean-cache"]).contains("wt-clean-cache"));
+    assert!(wt_open.exists());
+    assert!(wt_locked.exists());
+    assert!(wt_detached.exists());
+    assert!(wt_dirty.exists());
+    assert!(wt_protected.exists());
+
+    let repo_sweep = bin_command(&[
+        "sweep",
+        "--repo",
+        repo_dir.to_str().unwrap(),
+        "--herdr-bin",
+        fake_herdr.to_str().unwrap(),
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(repo_sweep.status.code(), Some(0), "{repo_sweep:?}");
+    assert!(
+        String::from_utf8_lossy(&repo_sweep.stdout)
+            .contains("summary (dry-run): 0 would remove, 3 kept, 2 skipped")
+    );
+
+    let unknown_flag = bin_command(&["sweep", "--aply"]).output().unwrap();
+    assert_failed(&unknown_flag, "failed: unknown sweep option: --aply");
+}
+
+#[test]
+fn extra_disposable_directories_cli_option_is_additive_and_validates_input() {
+    let repo = Repository::new();
+    repo.ignored_file("packages/app/node_modules/a.js", "node_modules/");
+    repo.ignored_file("packages/app/.local-tool-cache/entry", ".local-tool-cache/");
+    let output = invoke(
+        &repo.event().to_string(),
+        &["--extra-disposable-directories=[\".local-tool-cache\"]"],
+    );
+    assert_result(
+        &output,
+        0,
+        &format!("removed {}\n", repo.checkout.display()),
+    );
+    assert!(!repo.checkout.exists());
+
+    let repo = Repository::new();
+    let output = invoke(
+        &repo.event().to_string(),
+        &["--extra-disposable-directories=[\"../escape\"]"],
+    );
+    assert_failed(&output, "failed: invalid extra disposable directories");
+    assert!(repo.checkout.exists());
+}
+
+#[test]
+fn sweep_fails_closed_when_herdr_workspace_list_is_unavailable() {
+    let repo = Repository::new();
+    let output = bin_command(&[
+        "sweep",
+        "--apply",
+        "--repo",
+        repo.repository.to_str().unwrap(),
+        "--herdr-bin",
+        "/nonexistent/herdr-binary",
+    ])
+    .output()
+    .unwrap();
+    assert_failed(&output, "failed: cannot query open Herdr workspaces");
+    assert!(repo.checkout.exists());
+}
+
+#[test]
+fn help_and_version_flags_succeed() {
+    let help = bin_command(&["--help"]).output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("herdr-worktree-cleanup sweep"));
+
+    let version = bin_command(&["--version"]).output().unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&version.stdout).starts_with(&format!(
+            "herdr-worktree-cleanup {}",
+            env!("CARGO_PKG_VERSION")
+        ))
+    );
 }
