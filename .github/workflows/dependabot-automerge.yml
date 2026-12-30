@@ -1,7 +1,7 @@
 name: Dependabot automerge
 on:
   workflow_run:
-    workflows: [Checks and publication]
+    workflows: [Checks]
     types: [completed]
 
 permissions: {}
