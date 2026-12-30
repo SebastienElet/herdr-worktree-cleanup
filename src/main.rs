@@ -1,25 +1,19 @@
-mod config;
 mod diagnostics;
 mod docker;
 mod event;
-mod generated;
-mod ignored;
 mod json;
 mod notify;
-mod safe_fs;
-mod sha256;
 mod sweep;
 
-use config::Policy;
 use std::{
     env,
     ffi::OsString,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitCode, Stdio},
 };
 
 const HELP_TEXT: &str = "\
-herdr-worktree-cleanup — conservative linked-worktree cleanup for Herdr
+herdr-worktree-cleanup — linked-worktree cleanup for Herdr
 
 Usage:
   herdr-worktree-cleanup [EVENT OPTIONS]
@@ -28,27 +22,16 @@ Usage:
   herdr-worktree-cleanup sweep [SWEEP OPTIONS]
       Preview (default dry-run) or remove already-closed linked worktrees.
 
-  herdr-worktree-cleanup record-generated [--worktree <PATH>] <RELATIVE_PATH>...
-      Record SHA-256 fingerprints of generated or copied worktree files.
-
 Event options:
   --docker-cleanup=off|stop
-  --config=<PATH>
-  --disposable-ignored-directories=<JSON array>
-  --extra-disposable-directories=<JSON array>
-  --disposable-ignored-files=<JSON array>
 
 Sweep options:
-  --apply                                        Remove eligible worktrees (default: dry-run)
+  --apply                                        Remove closed linked worktrees (default: dry-run)
   --dry-run                                      Simulate without removing (default)
   --repo <PATH>                                  Inspect linked worktrees of this repository (repeatable)
   --worktrees-dir <PATH>                         Scan worktrees directory (default: ~/.herdr/worktrees)
   --herdr-bin <PATH>                             Override Herdr binary used for workspace list
   --docker-cleanup=off|stop
-  --config=<PATH>
-  --disposable-ignored-directories=<JSON array>
-  --extra-disposable-directories=<JSON array>
-  --disposable-ignored-files=<JSON array>
 ";
 
 pub(crate) fn git(directory: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -80,15 +63,141 @@ pub(crate) fn git(directory: &str, args: &[&str]) -> std::io::Result<std::proces
         .output()
 }
 
-struct EventOptions {
+pub(crate) fn remove_worktree_and_branch(
+    repo_root: &str,
+    checkout_path: &str,
     stop_docker: bool,
-    config_path: Option<PathBuf>,
-    replace_directories: Option<Vec<String>>,
-    extra_directories: Vec<String>,
-    disposable_files: Vec<String>,
+) -> Result<(), String> {
+    let branch = checked_out_branch(checkout_path)?;
+    if stop_docker {
+        docker::cleanup(checkout_path);
+    }
+    let removal = git(
+        repo_root,
+        &["worktree", "remove", "--force", "--", checkout_path],
+    )
+    .map_err(|error| error.to_string())?;
+    if !removal.status.success() {
+        return Err(git_error(&removal));
+    }
+    if let Some(branch) = branch
+        && !is_default_branch(repo_root, &branch)?
+        && branch_exists(repo_root, &branch)?
+    {
+        let deletion =
+            git(repo_root, &["branch", "-D", "--", &branch]).map_err(|error| error.to_string())?;
+        if !deletion.status.success() {
+            return Err(git_error(&deletion));
+        }
+    }
+    Ok(())
 }
 
-fn remove(input: &str, options: &EventOptions) -> Result<String, (Option<String>, String)> {
+fn checked_out_branch(checkout_path: &str) -> Result<Option<String>, String> {
+    let output = git(checkout_path, &["symbolic-ref", "--quiet", "HEAD"])
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let reference = String::from_utf8_lossy(&output.stdout);
+    let reference = json::trim(&reference);
+    Ok(reference.strip_prefix("refs/heads/").map(str::to_owned))
+}
+
+fn is_default_branch(repo_root: &str, branch: &str) -> Result<bool, String> {
+    let head = git(repo_root, &["symbolic-ref", "--quiet", "HEAD"])
+        .map_err(|error| format!("cannot inspect repository HEAD: {error}"))?;
+    if head.status.success() {
+        let reference = String::from_utf8_lossy(&head.stdout);
+        let reference = json::trim(&reference);
+        if reference.strip_prefix("refs/heads/") == Some(branch) {
+            return Ok(true);
+        }
+    } else if head.status.code() != Some(1) {
+        return Err(format!(
+            "cannot inspect repository HEAD: {}",
+            git_error(&head)
+        ));
+    }
+
+    let remote_heads = git(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(symref)",
+            "refs/remotes/*/HEAD",
+        ],
+    )
+    .map_err(|error| format!("cannot inspect remote default branch: {error}"))?;
+    if !remote_heads.status.success() {
+        return Err(format!(
+            "cannot inspect remote default branch: {}",
+            git_error(&remote_heads)
+        ));
+    }
+    let mut found_remote_default = false;
+    for line in String::from_utf8_lossy(&remote_heads.stdout).lines() {
+        let Some((refname, symref)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(prefix) = refname.strip_suffix("HEAD")
+            && let Some(remote_default) = symref.strip_prefix(prefix)
+            && !remote_default.is_empty()
+        {
+            found_remote_default = true;
+            if remote_default == branch {
+                return Ok(true);
+            }
+        }
+    }
+
+    let configured = git(repo_root, &["config", "--get", "init.defaultBranch"])
+        .map_err(|error| format!("cannot inspect init.defaultBranch: {error}"))?;
+    if configured.status.success() {
+        let default_name = String::from_utf8_lossy(&configured.stdout);
+        let default_name = json::trim(&default_name);
+        if !default_name.is_empty() && default_name == branch {
+            return Ok(true);
+        }
+    } else if configured.status.code() != Some(1) {
+        return Err(format!(
+            "cannot inspect init.defaultBranch: {}",
+            git_error(&configured)
+        ));
+    }
+
+    if !found_remote_default && matches!(branch, "main" | "master") {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn branch_exists(repo_root: &str, branch: &str) -> Result<bool, String> {
+    let reference = format!("refs/heads/{branch}");
+    let output = git(repo_root, &["show-ref", "--verify", "--quiet", &reference])
+        .map_err(|error| format!("cannot verify local branch {branch}: {error}"))?;
+    if output.status.success() {
+        Ok(true)
+    } else if output.status.code() == Some(1) {
+        Ok(false)
+    } else {
+        Err(format!(
+            "cannot verify local branch {branch}: {}",
+            git_error(&output)
+        ))
+    }
+}
+
+fn git_error(output: &std::process::Output) -> String {
+    let detail = json::trim(&String::from_utf8_lossy(&output.stderr)).to_owned();
+    if detail.is_empty() {
+        output.status.to_string()
+    } else {
+        detail
+    }
+}
+
+fn remove(input: &str, stop_docker: bool) -> Result<String, (Option<String>, String)> {
     let Some(worktree) = event::parse(input).map_err(|reason| (None, reason))? else {
         return Ok("skipped: event carries no worktree snapshot".to_owned());
     };
@@ -103,191 +212,9 @@ fn remove(input: &str, options: &EventOptions) -> Result<String, (Option<String>
     if !checkout.exists() {
         return Ok("skipped: checkout no longer exists".to_owned());
     }
-    let head = git(
-        &worktree.checkout_path,
-        &["symbolic-ref", "--quiet", "HEAD"],
-    )
-    .map_err(|error| (checkout_hint.clone(), error.to_string()))?;
-    if !head.status.success() {
-        return Ok("skipped: checkout HEAD is detached and its commits would be lost".to_owned());
-    }
-    let policy = Policy::resolve(
-        options.replace_directories.clone(),
-        options.extra_directories.clone(),
-        options.disposable_files.clone(),
-        options.config_path.as_deref(),
-        &worktree.repo_root,
-    )
-    .map_err(|reason| (checkout_hint.clone(), reason))?;
-    ignored::protect(&worktree.checkout_path, &worktree.repo_root, &policy)
-        .map_err(|reason| (checkout_hint.clone(), reason))?;
-    if options.stop_docker {
-        docker::cleanup(&worktree.checkout_path);
-    }
-    let removal = git(
-        &worktree.repo_root,
-        &[
-            "-c",
-            "status.showUntrackedFiles=all",
-            "worktree",
-            "remove",
-            "--",
-            &worktree.checkout_path,
-        ],
-    )
-    .map_err(|error| (checkout_hint.clone(), error.to_string()))?;
-    if !removal.status.success() {
-        return Err((
-            checkout_hint,
-            json::trim(&String::from_utf8_lossy(&removal.stderr)).to_owned(),
-        ));
-    }
+    remove_worktree_and_branch(&worktree.repo_root, &worktree.checkout_path, stop_docker)
+        .map_err(|reason| (checkout_hint, reason))?;
     Ok(format!("removed {}", worktree.checkout_path))
-}
-
-fn parse_event_options(args: &[OsString]) -> Result<EventOptions, String> {
-    let mut stop_docker = false;
-    let mut config_path = None;
-    let mut replace_option = None;
-    let mut extra_option = None;
-    let mut files_option = None;
-
-    for argument in args {
-        let Some(text) = argument.to_str() else {
-            let encoded = argument.as_encoded_bytes();
-            if encoded.starts_with(ignored::OPTION.as_bytes()) {
-                return Err("invalid disposable ignored directories: expected UTF-8".to_owned());
-            }
-            if encoded.starts_with(ignored::EXTRA_DIRECTORIES_OPTION.as_bytes()) {
-                return Err("invalid extra disposable directories: expected UTF-8".to_owned());
-            }
-            if encoded.starts_with(ignored::DISPOSABLE_FILES_OPTION.as_bytes()) {
-                return Err("invalid disposable ignored files: expected UTF-8".to_owned());
-            }
-            if encoded.starts_with(b"--config") {
-                return Err("invalid config option: expected UTF-8".to_owned());
-            }
-            continue;
-        };
-        if text == "--docker-cleanup=stop" {
-            stop_docker = true;
-        }
-        if text.starts_with(ignored::OPTION) {
-            let value = text
-                .strip_prefix(ignored::OPTION)
-                .and_then(|value| value.strip_prefix('='));
-            if replace_option.is_some() || value.is_none() {
-                return Err(
-                    "invalid disposable ignored directories: use one JSON array option".to_owned(),
-                );
-            }
-            replace_option = value.map(str::to_owned);
-        } else if text.starts_with(ignored::EXTRA_DIRECTORIES_OPTION) {
-            let value = text
-                .strip_prefix(ignored::EXTRA_DIRECTORIES_OPTION)
-                .and_then(|value| value.strip_prefix('='));
-            if extra_option.is_some() || value.is_none() {
-                return Err(
-                    "invalid extra disposable directories: use one JSON array option".to_owned(),
-                );
-            }
-            extra_option = value.map(str::to_owned);
-        } else if text.starts_with(ignored::DISPOSABLE_FILES_OPTION) {
-            let value = text
-                .strip_prefix(ignored::DISPOSABLE_FILES_OPTION)
-                .and_then(|value| value.strip_prefix('='));
-            if files_option.is_some() || value.is_none() {
-                return Err(
-                    "invalid disposable ignored files: use one JSON array option".to_owned(),
-                );
-            }
-            files_option = value.map(str::to_owned);
-        } else if text.starts_with("--config") {
-            let value = text
-                .strip_prefix("--config")
-                .and_then(|value| value.strip_prefix('='))
-                .filter(|value| !value.is_empty());
-            if config_path.is_some() || value.is_none() {
-                return Err("invalid config option: use --config=<path>".to_owned());
-            }
-            config_path = value.map(PathBuf::from);
-        }
-    }
-
-    let replace_directories = ignored::disposable_directories(replace_option.as_deref())
-        .map_err(|reason| format!("invalid disposable ignored directories: {reason}"))?;
-    let extra_directories = ignored::extra_disposable_directories(extra_option.as_deref())
-        .map_err(|reason| format!("invalid extra disposable directories: {reason}"))?;
-    let disposable_files = ignored::disposable_files(files_option.as_deref())
-        .map_err(|reason| format!("invalid disposable ignored files: {reason}"))?;
-
-    Ok(EventOptions {
-        stop_docker,
-        config_path,
-        replace_directories,
-        extra_directories,
-        disposable_files,
-    })
-}
-
-fn run_record_generated(args: &[OsString]) -> Result<String, String> {
-    let mut worktree: Option<PathBuf> = None;
-    let mut paths = Vec::new();
-    let mut stop_flags = false;
-    let mut index = 0;
-
-    while index < args.len() {
-        let Some(text) = args[index].to_str() else {
-            return Err("invalid record-generated argument: expected UTF-8".to_owned());
-        };
-        if !stop_flags {
-            match text {
-                "--" => {
-                    stop_flags = true;
-                    index += 1;
-                    continue;
-                }
-                "--worktree" => {
-                    index += 1;
-                    let value = args
-                        .get(index)
-                        .and_then(|v| v.to_str())
-                        .ok_or_else(|| "missing value for --worktree".to_owned())?;
-                    if worktree.is_some() {
-                        return Err("duplicate --worktree option".to_owned());
-                    }
-                    worktree = Some(PathBuf::from(value));
-                    index += 1;
-                    continue;
-                }
-                _ if text.starts_with("--worktree=") => {
-                    let value = &text["--worktree=".len()..];
-                    if value.is_empty() || worktree.is_some() {
-                        return Err("invalid or duplicate --worktree option".to_owned());
-                    }
-                    worktree = Some(PathBuf::from(value));
-                    index += 1;
-                    continue;
-                }
-                _ if text.starts_with('-') => {
-                    return Err(format!("unknown record-generated option: {text}"));
-                }
-                _ => {}
-            }
-        }
-        paths.push(text.to_owned());
-        index += 1;
-    }
-
-    let checkout = match worktree {
-        Some(path) if path.is_absolute() => path,
-        Some(path) => env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .map_err(|error| format!("cannot resolve worktree path: {error}"))?,
-        None => env::current_dir()
-            .map_err(|error| format!("cannot determine current directory: {error}"))?,
-    };
-    generated::record(&checkout, &paths)
 }
 
 fn main() -> ExitCode {
@@ -318,38 +245,19 @@ fn main() -> ExitCode {
                     }
                 };
             }
-            "record-generated" => {
-                return match run_record_generated(&args[1..]) {
-                    Ok(message) => {
-                        println!("{message}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(reason) => {
-                        println!("failed: {reason}");
-                        ExitCode::FAILURE
-                    }
-                };
-            }
             _ => {}
         }
     }
 
-    let options = match parse_event_options(&args) {
-        Ok(options) => options,
-        Err(reason) => {
-            notify::on_refusal(None, &reason);
-            println!("failed: {reason}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let stop_docker = args.iter().any(|arg| arg == "--docker-cleanup=stop");
     let input = env::var("HERDR_PLUGIN_EVENT_JSON").unwrap_or_default();
-    match remove(&input, &options) {
+    match remove(&input, stop_docker) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
         }
         Err((checkout_hint, reason)) => {
-            notify::on_refusal(checkout_hint.as_deref(), &reason);
+            notify::on_failure(checkout_hint.as_deref(), &reason);
             println!("failed: {reason}");
             ExitCode::FAILURE
         }

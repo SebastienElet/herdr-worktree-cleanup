@@ -1,4 +1,4 @@
-use crate::{config::Policy, docker, git, ignored, json};
+use crate::{git, json, remove_worktree_and_branch};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,10 +20,6 @@ struct Options {
     repos: Vec<PathBuf>,
     worktrees_dir: Option<PathBuf>,
     herdr_bin: Option<OsString>,
-    config_path: Option<PathBuf>,
-    replace_directories: Option<String>,
-    extra_directories: Option<String>,
-    disposable_files: Option<String>,
 }
 
 struct WorktreeEntry {
@@ -43,12 +39,6 @@ enum DiscoveryEntry {
 
 pub fn run(args: &[OsString]) -> Result<String, String> {
     let options = parse_args(args)?;
-    let replace = ignored::disposable_directories(options.replace_directories.as_deref())
-        .map_err(|reason| format!("invalid disposable ignored directories: {reason}"))?;
-    let extra = ignored::extra_disposable_directories(options.extra_directories.as_deref())
-        .map_err(|reason| format!("invalid extra disposable directories: {reason}"))?;
-    let files = ignored::disposable_files(options.disposable_files.as_deref())
-        .map_err(|reason| format!("invalid disposable ignored files: {reason}"))?;
 
     let herdr_bin = options
         .herdr_bin
@@ -115,93 +105,20 @@ pub fn run(args: &[OsString]) -> Result<String, String> {
                     continue;
                 };
 
-                match git(checkout_str, &["symbolic-ref", "--quiet", "HEAD"]) {
-                    Ok(output) if output.status.success() => {}
-                    Ok(_) => {
-                        lines.push(format!(
-                            "skipped {}: checkout HEAD is detached and its commits would be lost",
-                            worktree.checkout_path.display()
-                        ));
-                        skipped += 1;
-                        continue;
-                    }
-                    Err(error) => {
-                        lines.push(format!(
-                            "kept {}: cannot inspect HEAD: {error}",
-                            worktree.checkout_path.display()
-                        ));
-                        kept += 1;
-                        continue;
-                    }
-                }
-
-                if let Err(reason) = check_clean_status(checkout_str) {
-                    lines.push(format!(
-                        "kept {}: {reason}",
-                        worktree.checkout_path.display()
-                    ));
-                    kept += 1;
-                    continue;
-                }
-
-                let policy = Policy::resolve(
-                    replace.clone(),
-                    extra.clone(),
-                    files.clone(),
-                    options.config_path.as_deref(),
-                    repo_root_str,
-                )?;
-
-                if let Err(reason) = ignored::protect(checkout_str, repo_root_str, &policy) {
-                    lines.push(format!(
-                        "kept {}: {reason}",
-                        worktree.checkout_path.display()
-                    ));
-                    kept += 1;
-                    continue;
-                }
-
                 if !options.apply {
                     lines.push(format!("would remove {}", worktree.checkout_path.display()));
                     eligible_or_removed += 1;
                     continue;
                 }
 
-                if options.stop_docker {
-                    docker::cleanup(checkout_str);
-                }
-                match git(
-                    repo_root_str,
-                    &[
-                        "-c",
-                        "status.showUntrackedFiles=all",
-                        "worktree",
-                        "remove",
-                        "--",
-                        checkout_str,
-                    ],
-                ) {
-                    Ok(output) if output.status.success() => {
+                match remove_worktree_and_branch(repo_root_str, checkout_str, options.stop_docker) {
+                    Ok(()) => {
                         lines.push(format!("removed {}", worktree.checkout_path.display()));
                         eligible_or_removed += 1;
                     }
-                    Ok(output) => {
-                        let detail =
-                            json::trim(&String::from_utf8_lossy(&output.stderr)).to_owned();
-                        let reason = if detail.is_empty() {
-                            output.status.to_string()
-                        } else {
-                            detail
-                        };
+                    Err(reason) => {
                         lines.push(format!(
                             "failed {}: {reason}",
-                            worktree.checkout_path.display()
-                        ));
-                        failed += 1;
-                    }
-                    Err(error) => {
-                        lines.push(format!(
-                            "failed {}: {error}",
                             worktree.checkout_path.display()
                         ));
                         failed += 1;
@@ -232,10 +149,6 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
         repos: Vec::new(),
         worktrees_dir: None,
         herdr_bin: None,
-        config_path: None,
-        replace_directories: None,
-        extra_directories: None,
-        disposable_files: None,
     };
 
     let mut index = 0;
@@ -276,16 +189,6 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
                 }
                 options.herdr_bin = Some(value.clone());
             }
-            "--config" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or_else(|| "missing value for --config".to_owned())?;
-                if options.config_path.is_some() {
-                    return Err("duplicate --config option".to_owned());
-                }
-                options.config_path = Some(resolve_path(Path::new(value))?);
-            }
             _ if argument.starts_with("--repo=") => {
                 let value = &argument["--repo=".len()..];
                 if value.is_empty() {
@@ -306,48 +209,6 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
                     return Err("invalid or duplicate --herdr-bin option".to_owned());
                 }
                 options.herdr_bin = Some(OsString::from(value));
-            }
-            _ if argument.starts_with("--config=") => {
-                let value = &argument["--config=".len()..];
-                if value.is_empty() || options.config_path.is_some() {
-                    return Err("invalid or duplicate --config option".to_owned());
-                }
-                options.config_path = Some(resolve_path(Path::new(value))?);
-            }
-            _ if argument.starts_with(ignored::OPTION) => {
-                let value = argument
-                    .strip_prefix(ignored::OPTION)
-                    .and_then(|value| value.strip_prefix('='));
-                if options.replace_directories.is_some() || value.is_none() {
-                    return Err(
-                        "invalid disposable ignored directories: use one JSON array option"
-                            .to_owned(),
-                    );
-                }
-                options.replace_directories = value.map(str::to_owned);
-            }
-            _ if argument.starts_with(ignored::EXTRA_DIRECTORIES_OPTION) => {
-                let value = argument
-                    .strip_prefix(ignored::EXTRA_DIRECTORIES_OPTION)
-                    .and_then(|value| value.strip_prefix('='));
-                if options.extra_directories.is_some() || value.is_none() {
-                    return Err(
-                        "invalid extra disposable directories: use one JSON array option"
-                            .to_owned(),
-                    );
-                }
-                options.extra_directories = value.map(str::to_owned);
-            }
-            _ if argument.starts_with(ignored::DISPOSABLE_FILES_OPTION) => {
-                let value = argument
-                    .strip_prefix(ignored::DISPOSABLE_FILES_OPTION)
-                    .and_then(|value| value.strip_prefix('='));
-                if options.disposable_files.is_some() || value.is_none() {
-                    return Err(
-                        "invalid disposable ignored files: use one JSON array option".to_owned(),
-                    );
-                }
-                options.disposable_files = value.map(str::to_owned);
             }
             other => {
                 return Err(format!("unknown sweep option: {other}"));
@@ -672,24 +533,4 @@ fn parse_porcelain_worktrees(bytes: &[u8]) -> Result<Vec<WorktreeEntry>, String>
         });
     }
     Ok(linked)
-}
-
-fn check_clean_status(checkout: &str) -> Result<(), String> {
-    let output = git(
-        checkout,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )
-    .map_err(|error| format!("cannot inspect worktree status: {error}"))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let warning = json::trim(&stderr);
-    if !warning.is_empty() {
-        return Err(format!("cannot inspect worktree status: {warning}"));
-    }
-    if !output.status.success() {
-        return Err(format!("cannot inspect worktree status: {}", output.status));
-    }
-    if !output.stdout.is_empty() {
-        return Err("worktree has modified or untracked files".to_owned());
-    }
-    Ok(())
 }

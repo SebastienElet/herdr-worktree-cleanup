@@ -1,74 +1,37 @@
 # Herdr Worktree Cleanup
 
 Native Rust handler for Herdr `workspace.closed`, plugin ID `dotfiles.worktree-cleanup`.
-Git refuses dirty, untracked, locked and foreign checkouts. Detached HEADs and branches are
-preserved. Common ignored cache and build directories (`node_modules`, `target`, `.moon/cache`,
-`.bun-install-cache`, `.turbo`, `dist`, `build`, `.next`, `.nuxt`, `.svelte-kit`, `.astro`,
-`.vite`, `.cache`, `.parcel-cache`, `.nx/cache`, `.angular/cache`, `coverage`, `__pycache__`,
-`.pytest_cache`, `.mypy_cache`, `.ruff_cache`) are disposable at the root and in nested
-packages. Regular `.env` files byte-identical to the primary checkout and unchanged files
-recorded with `record-generated` are also disposable. Files and symlinks named like disposable
-directories, symlinks in general, unique or modified `.env` files and unknown ignored paths
-remain protected. A Git or configuration error fails closed.
 
-When removal is refused under Herdr (`HERDR_BIN_PATH`), the handler sends a Herdr notification
-with the kept worktree and grouped blocking paths (never file contents).
+When a Herdr workspace backed by a linked worktree closes, the handler removes the worktree
+with `git worktree remove --force` (including ignored files, uncommitted changes, untracked
+files and detached HEADs) and deletes its local branch with `git branch -D`. Remote branches
+are never touched.
 
-## Configuration
+Safeguards:
+- Never touches the primary checkout.
+- Never deletes the repository's default branch.
+- `sweep` never touches worktrees whose workspace is open in Herdr, and removes nothing if
+  Herdr's workspace list cannot be read.
+- Under Herdr (`HERDR_BIN_PATH`), sends a notification only on real removal failures (such as
+  locked worktrees or Git errors).
 
-Add disposable directories or files without replacing the defaults in
-`$(herdr plugin config-dir dotfiles.worktree-cleanup)/config.json` (survives plugin updates)
-or per repository in `<repo_root>/.herdr-worktree-cleanup.json`:
+Run `herdr-worktree-cleanup --help` for event and `sweep` options (including
+`--docker-cleanup=stop`).
 
-```json
-{
-  "extra_disposable_directories": [".local-tool-cache"],
-  "disposable_files": [".env.local"],
-  "repos": {
-    "/path/to/monorepo": {
-      "extra_disposable_directories": [".custom-cache"],
-      "disposable_files": ["certs/dev.pem"]
-    }
-  }
-}
-```
+## Sweeping closed worktrees
 
-For worktree-generated files (such as `.env` with per-worktree ports or copied certificates),
-record their SHA-256 fingerprints during worktree setup; they stay disposable until modified:
-
-```sh
-herdr-worktree-cleanup record-generated --worktree "$WORKTREE" .env certs/dev.pem
-```
-
-Event flags (run `herdr-worktree-cleanup --help` for the full list):
-- `--extra-disposable-directories=<JSON array>` and `--disposable-ignored-files=<JSON array>`
-  extend the defaults.
-- `--disposable-ignored-directories=<JSON array>` replaces the built-in directory list with
-  literal root-relative entries; `--disposable-ignored-directories=[]` protects every ignored
-  file.
-- `--docker-cleanup=stop` stops Compose containers matching the exact `working_dir` label after
-  HEAD and ignored-file checks (off by default; failures and 15-second timeouts do not block
-  Git cleanup).
-
-## Recovering already-kept worktrees
-
-Preview closed worktrees eligible for removal (dry-run by default; skips open Herdr workspaces,
-locked worktrees, detached HEADs, dirty checkouts and protected ignored paths):
+Preview closed linked worktrees (dry-run by default) or remove them:
 
 ```sh
 herdr-worktree-cleanup sweep
 herdr-worktree-cleanup sweep --apply
 ```
 
-The `dotfiles.worktree-cleanup.sweep` Herdr action runs the dry-run preview. Use `--repo <path>`
-or `--worktrees-dir <path>` to target specific repositories or directories.
+The `dotfiles.worktree-cleanup.sweep` Herdr action runs the dry-run preview.
 
 The handler requires an absolute checkout path and clears inherited repository-local Git
-overrides before inspecting or removing it. Inspection and removal are separate Git operations.
-Stop concurrent writers before closure and lock worktrees that must stay available, including
-those supplying deployed links.
-
-Target: macOS ARM64 with Git. Herdr 0.9.3 is the declared minimum.
+overrides before inspecting or removing it. Target: macOS ARM64 with Git. Herdr 0.9.3 is the
+declared minimum.
 
 Accepted parity exception: malformed `length` array coercion is limited to 4,096 nesting levels.
 Beyond that, the handler returns `failed: Maximum call stack size exceeded.` with exit code 1.
@@ -95,7 +58,7 @@ a durable directory:
 ```sh
 mkdir -p "$HOME/.local/share/herdr-worktree-cleanup"
 cd "$HOME/.local/share/herdr-worktree-cleanup"
-npm install --save-exact --ignore-scripts @sebastienelet/herdr-worktree-cleanup@1.1.0
+npm install --save-exact --ignore-scripts @sebastienelet/herdr-worktree-cleanup@2.0.0
 herdr plugin link "$PWD/node_modules/@sebastienelet/herdr-worktree-cleanup-darwin-arm64"
 ```
 

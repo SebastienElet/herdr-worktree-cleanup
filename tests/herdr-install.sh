@@ -68,9 +68,9 @@ for tag in first second; do
 done
 
 fixture_git -C repo init -q -b main
-printf 'kept-data\n.bun-install-cache/\n.turbo/\ndist/\nnode_modules/\n.env\n' > repo/.gitignore
-printf 'DEMO=1\n' > repo/.env
-fixture_git -C repo add -- .gitignore
+printf 'target.noindex/\n.env\n' > repo/.gitignore
+printf 'base\n' > repo/tracked.txt
+fixture_git -C repo add -- .gitignore tracked.txt
 fixture_git -C repo commit -qm initial
 
 "${herdr_environment[@]}" "$herdr_binary" server > server.log 2>&1 &
@@ -81,18 +81,17 @@ for attempt in {1..100}; do
 done
 test -S "$trial/home/.config/herdr/herdr.sock"
 
-for branch in clean caches protected; do
+for branch in clean dirty locked; do
   workspace_id=$(run_herdr worktree create --cwd "$trial/repo" --base main --branch "$branch" \
     --path "$trial/$branch" --trust-repository | jq -er '.result.workspace.workspace_id')
-  if [[ "$branch" == caches ]]; then
-    mkdir -p caches/.bun-install-cache/pkg caches/.turbo caches/packages/app/node_modules/pkg caches/packages/app/dist
-    printf 'cache\n' > caches/.bun-install-cache/pkg/entry
-    printf 'turbo\n' > caches/.turbo/entry
-    printf 'dep\n' > caches/packages/app/node_modules/pkg/index.js
-    printf 'build\n' > caches/packages/app/dist/index.js
-    printf 'DEMO=1\n' > caches/.env
-  elif [[ "$branch" == protected ]]; then
-    printf 'important\n' > protected/kept-data
+  if [[ "$branch" == dirty ]]; then
+    mkdir -p dirty/target.noindex/debug
+    printf 'bin\n' > dirty/target.noindex/debug/app
+    printf 'UNIQUE=1\n' > dirty/.env
+    printf 'modified\n' > dirty/tracked.txt
+    printf 'wip\n' > dirty/untracked.txt
+  elif [[ "$branch" == locked ]]; then
+    fixture_git -C repo worktree lock "$trial/locked"
   fi
   run_herdr workspace close "$workspace_id"
 done
@@ -105,16 +104,20 @@ for attempt in {1..100}; do
   fi
   sleep 0.1
 done
-jq -e --arg clean "removed $trial/clean" --arg caches "removed $trial/caches" '
+jq -e --arg clean "removed $trial/clean" --arg dirty "removed $trial/dirty" '
   [.result.logs[] | select(.event == "workspace.closed" and .finished_unix_ms != null)] as $closed
   | ($closed | length == 3)
     and any($closed[]; .exit_code == 0 and (.stdout | startswith($clean)))
-    and any($closed[]; .exit_code == 0 and (.stdout | startswith($caches)))
-    and any($closed[]; .exit_code == 1 and (.stdout | contains("protected ignored path \"kept-data\"")))
+    and any($closed[]; .exit_code == 0 and (.stdout | startswith($dirty)))
+    and any($closed[]; .exit_code == 1 and (.stdout | startswith("failed: ")))
 ' <<< "$logs"
 test ! -e clean
-test ! -e caches
-test "$(cat protected/kept-data)" = important
+test ! -e dirty
+test -e locked
+test -z "$(fixture_git -C repo branch --list clean)"
+test -z "$(fixture_git -C repo branch --list dirty)"
+test -n "$(fixture_git -C repo branch --list locked)"
+test -n "$(fixture_git -C repo branch --list main)"
 if [[ -f docker-calls ]]; then
   printf '%s\n' 'Closing a workspace invoked Docker:' >&2
   cat docker-calls >&2
