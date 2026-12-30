@@ -2,34 +2,73 @@
 
 Native Rust handler for Herdr `workspace.closed`, plugin ID `dotfiles.worktree-cleanup`.
 Git refuses dirty, untracked, locked and foreign checkouts. Detached HEADs and branches are
-preserved. Ignored files are protected except under the root-relative directories
-`node_modules/`, `target/` and `.moon/cache/`. A Git inspection error or warning also
-prevents removal. Files and symlinks named like these directories remain protected.
+preserved. Common ignored cache and build directories (`node_modules`, `target`, `.moon/cache`,
+`.bun-install-cache`, `.turbo`, `dist`, `build`, `.next`, `.nuxt`, `.svelte-kit`, `.astro`,
+`.vite`, `.cache`, `.parcel-cache`, `.nx/cache`, `.angular/cache`, `coverage`, `__pycache__`,
+`.pytest_cache`, `.mypy_cache`, `.ruff_cache`) are disposable at the root and in nested
+packages. Regular `.env` files byte-identical to the primary checkout and unchanged files
+recorded with `record-generated` are also disposable. Files and symlinks named like disposable
+directories, symlinks in general, unique or modified `.env` files and unknown ignored paths
+remain protected. A Git or configuration error fails closed.
 
-Set `--disposable-ignored-directories=<JSON array>` in the event command to replace the defaults.
+When removal is refused under Herdr (`HERDR_BIN_PATH`), the handler sends a Herdr notification
+with the kept worktree and grouped blocking paths (never file contents).
 
-```toml
-command = [
-  "bin/herdr-worktree-cleanup",
-  "--docker-cleanup=off",
-  '--disposable-ignored-directories=["node_modules","target",".moon/cache","packages/app/node_modules"]',
-]
+## Configuration
+
+Add disposable directories or files without replacing the defaults in
+`$(herdr plugin config-dir dotfiles.worktree-cleanup)/config.json` (survives plugin updates)
+or per repository in `<repo_root>/.herdr-worktree-cleanup.json`:
+
+```json
+{
+  "extra_disposable_directories": [".local-tool-cache"],
+  "disposable_files": [".env.local"],
+  "repos": {
+    "/path/to/monorepo": {
+      "extra_disposable_directories": [".custom-cache"],
+      "disposable_files": ["certs/dev.pem"]
+    }
+  }
+}
 ```
 
-Use `--disposable-ignored-directories=[]` to protect every ignored file. Entries are literal
-root-relative directory paths. Empty, dot and parent segments, trailing slashes, backslashes,
-missing values and repeated options are rejected. A broad entry makes every ignored file
-under that directory disposable. Git still refuses tracked changes and non-ignored untracked
-files inside these directories.
+For worktree-generated files (such as `.env` with per-worktree ports or copied certificates),
+record their SHA-256 fingerprints during worktree setup; they stay disposable until modified:
+
+```sh
+herdr-worktree-cleanup record-generated --worktree "$WORKTREE" .env certs/dev.pem
+```
+
+Event flags (run `herdr-worktree-cleanup --help` for the full list):
+- `--extra-disposable-directories=<JSON array>` and `--disposable-ignored-files=<JSON array>`
+  extend the defaults.
+- `--disposable-ignored-directories=<JSON array>` replaces the built-in directory list with
+  literal root-relative entries; `--disposable-ignored-directories=[]` protects every ignored
+  file.
+- `--docker-cleanup=stop` stops Compose containers matching the exact `working_dir` label after
+  HEAD and ignored-file checks (off by default; failures and 15-second timeouts do not block
+  Git cleanup).
+
+## Recovering already-kept worktrees
+
+Preview closed worktrees eligible for removal (dry-run by default; skips open Herdr workspaces,
+locked worktrees, detached HEADs, dirty checkouts and protected ignored paths):
+
+```sh
+herdr-worktree-cleanup sweep
+herdr-worktree-cleanup sweep --apply
+```
+
+The `dotfiles.worktree-cleanup.sweep` Herdr action runs the dry-run preview. Use `--repo <path>`
+or `--worktrees-dir <path>` to target specific repositories or directories.
 
 The handler requires an absolute checkout path and clears inherited repository-local Git
-overrides before inspecting or removing it. Inspection and removal are separate Git operations. Stop concurrent writers before closure
-and lock worktrees that must stay available, including those supplying deployed links.
+overrides before inspecting or removing it. Inspection and removal are separate Git operations.
+Stop concurrent writers before closure and lock worktrees that must stay available, including
+those supplying deployed links.
 
 Target: macOS ARM64 with Git. Herdr 0.9.3 is the declared minimum.
-Docker is optional and off by default. With `--docker-cleanup=stop`, the handler stops
-containers matching the exact Compose `working_dir` label after checking HEAD and ignored
-files. Docker failures and 15-second command timeouts do not block Git cleanup.
 
 Accepted parity exception: malformed `length` array coercion is limited to 4,096 nesting levels.
 Beyond that, the handler returns `failed: Maximum call stack size exceeded.` with exit code 1.
@@ -56,34 +95,21 @@ a durable directory:
 ```sh
 mkdir -p "$HOME/.local/share/herdr-worktree-cleanup"
 cd "$HOME/.local/share/herdr-worktree-cleanup"
-npm install --save-exact --ignore-scripts @sebastienelet/herdr-worktree-cleanup@1.0.4
+npm install --save-exact --ignore-scripts @sebastienelet/herdr-worktree-cleanup@1.1.0
 herdr plugin link "$PWD/node_modules/@sebastienelet/herdr-worktree-cleanup-darwin-arm64"
 ```
 
 Keep the installation lockfile; reproduce with `npm ci --ignore-scripts`. The native package
 contains the Herdr manifest and binary; the main package exposes the Node ≥22.14.0 CLI launcher.
-The following switching procedure remains to be qualified in Herdr. Suspend closures and record
-`herdr plugin list`. Disable/unlink only the owned
-`dotfiles.worktree-cleanup` registration, then link the native package and test disposable worktrees.
-Maintain one active handler. Roll back by disabling/unlinking it and restoring the recorded installation;
-deleted ignored files cannot be recovered this way. Uninstall by disabling/unlinking before npm removal.
+See [distribution decision](docs/adr/0001-native-rust-distribution.md).
 
 Development (Rust toolchain pinned in `rust-toolchain.toml`):
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 npm run build
 npm test
 actionlint
 ```
-
-Automated tests use disposable Git repositories and substitute Docker. A separate smoke test on
-macOS ARM64 used isolated Herdr 0.9.3 and 0.9.5 servers to exercise clean removal and refusal
-when ignored data was protected.
-
-The manual `main` workflow publishes the native package, then the launcher, with npm
-provenance. The first native release requires registering the package and configuring its
-trusted publisher before running the workflow.
-See [distribution decision](docs/adr/0001-native-rust-distribution.md).
