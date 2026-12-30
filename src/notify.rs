@@ -10,16 +10,16 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 400;
 
-pub fn on_refusal(checkout_path: Option<&str>, reason: &str) {
+pub fn on_failure(checkout_path: Option<&str>, reason: &str) {
     let Some(herdr_bin) = env::var_os("HERDR_BIN_PATH").filter(|value| !value.is_empty()) else {
         return;
     };
     let title = match checkout_path {
         Some(path) => match Path::new(path).file_name().and_then(|name| name.to_str()) {
             Some(name) if !name.is_empty() => {
-                truncate(&format!("Worktree kept: {name}"), MAX_TITLE_CHARS)
+                truncate(&format!("Worktree cleanup failed: {name}"), MAX_TITLE_CHARS)
             }
-            _ => "Worktree kept".to_owned(),
+            _ => "Worktree cleanup failed".to_owned(),
         },
         None => "Worktree cleanup failed".to_owned(),
     };
